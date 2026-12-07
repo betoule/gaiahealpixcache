@@ -41,6 +41,18 @@ class GaiaProduct:
     spectro_flux_cols : tuple[int, int]
         Column index range [start, stop) for flux values in spectroscopy CSV,
         or output flux index range for continuous spectra after gaiaxpy sampling.
+    release : str
+        Gaia data release ("dr3" or "dr4"). Included in the cache key so
+        caches from different releases never collide.
+    partition : str
+        Sky partitioning scheme used by the product files. ``"pixel_range"``
+        for DR3 contiguous HEALPix pixel ranges (e.g. "0-63"); ``"region"``
+        for the DR4 HEALPix nested quadtree regions (e.g. "0101").
+    file_format : str
+        Underlying file format, ``"csv"`` (gzipped) or ``"parquet"``.
+    source_product : str
+        For continuous-spectra products, the name of the source catalogue
+        product used to enrich metadata (``ra``/``dec``) after calibration.
     """
 
     name: str
@@ -56,15 +68,21 @@ class GaiaProduct:
         default_factory=lambda: ["source_id", "ra", "dec"]
     )
     spectro_flux_cols: tuple[int, int] = field(default=(4, 347))
+    release: str = field(default="dr3")
+    partition: str = field(default="pixel_range")
+    file_format: str = field(default="csv")
+    source_product: str = field(default="source")
 
     def config_hash(self):
         """Return a short hash of the product configuration.
 
-        Used to make cache filenames unique per product+columns+filter+flags combo.
+        Used to make cache filenames unique per product+columns+filter+flags
+        combo plus release, partitioning scheme and file format.
         """
         config_str = (
             f"{self.name}:{','.join(sorted(self.columns))}:"
             f"{self.where or ''}:spectro={self.spectro}:cont={self.continuous}"
+            f":rel={self.release}:part={self.partition}:fmt={self.file_format}"
         )
         return hashlib.md5(config_str.encode()).hexdigest()[:8]
 
@@ -138,6 +156,45 @@ DEFAULT_PRODUCTS: dict[str, "GaiaProduct"] = {
         continuous=True,
         spectro_meta_cols=["source_id", "ra", "dec"],
         spectro_flux_cols=(4, 347),
+    ),
+    # -- DR4 products (Parquet, HEALPix nested quadtree region partitioning) --
+    "source_dr4": GaiaProduct(
+        name="source_dr4",
+        url="https://cdn.gea.esac.esa.int/Gaia/gdr4/GaiaSource/",
+        md5sum_file="_MD5SUM.txt",
+        file_prefix="GaiaSource_",
+        file_ext=".parquet",
+        columns=COLUMNS_OF_INTEREST,
+        release="dr4",
+        partition="region",
+        file_format="parquet",
+    ),
+    "bright_sources_dr4": GaiaProduct(
+        name="bright_sources_dr4",
+        url="https://cdn.gea.esac.esa.int/Gaia/gdr4/GaiaSource/",
+        md5sum_file="_MD5SUM.txt",
+        file_prefix="GaiaSource_",
+        file_ext=".parquet",
+        columns=COLUMNS_OF_INTEREST,
+        where="phot_g_mean_mag < 16",
+        release="dr4",
+        partition="region",
+        file_format="parquet",
+    ),
+    "continuous_spectra_dr4": GaiaProduct(
+        name="continuous_spectra_dr4",
+        url="https://cdn.gea.esac.esa.int/Gaia/gdr4/Spectroscopy/XpContinuousMeanSpectrum/",
+        md5sum_file="_MD5SUM.txt",
+        file_prefix="XpContinuousMeanSpectrum_",
+        file_ext=".parquet",
+        columns=["source_id"],
+        spectro=True,
+        continuous=True,
+        release="dr4",
+        partition="region",
+        file_format="parquet",
+        source_product="source_dr4",
+        spectro_flux_cols=(4, 689),
     ),
 }
 

@@ -64,10 +64,13 @@ A *product* defines which columns are loaded from the Gaia archive and which row
 
 | Product | Description | Filter |
 |---|---|---|
-| `source` | Full Gaia source catalog (selected columns) | none |
-| `bright_sources` | Sources with G < 16 | `phot_g_mean_mag < 16` |
-| `sampled_spectra` | Sampled mean spectra (343 flux points) | none |
-| `continuous_spectra` | Continuous mean spectra (calibrated & sampled via gaiaxpy) | none |
+| `source` | Full Gaia DR3 source catalog (selected columns) | none |
+| `bright_sources` | DR3 sources with G < 16 | `phot_g_mean_mag < 16` |
+| `sampled_spectra` | DR3 sampled mean spectra (343 flux points) | none |
+| `continuous_spectra` | DR3 continuous mean spectra (calibrated & sampled via gaiaxpy) | none |
+| `source_dr4` | Full Gaia DR4 source catalog (Parquet) | none |
+| `bright_sources_dr4` | DR4 sources with G < 16 | `phot_g_mean_mag < 16` |
+| `continuous_spectra_dr4` | DR4 continuous mean spectra (calibrated & sampled via gaiaxpy) | none |
 
 ```python
 # Use the bright_sources product to save disk space
@@ -78,6 +81,26 @@ The default column set is:
 `source_id`, `ra`, `ra_error`, `dec`, `dec_error`, `parallax`, `parallax_error`,
 `pmra`, `pmra_error`, `pmdec`, `pmdec_error`, `phot_g_mean_mag`, `phot_bp_mean_mag`,
 `phot_rp_mean_mag`, `radial_velocity`, `radial_velocity_error`.
+
+### Gaia DR4 Products
+
+The `*_dr4` products read the **Gaia DR4** archive (Parquet files partitioned
+by a HEALPix nested quadtree) instead of DR3. The API is identical — migrating
+from DR3 to DR4 is just a change of the `product` name:
+
+```python
+sources = gaiahealpixcache.query(76.377, 52.831, product="source_dr4")
+```
+
+DR4 Parquet files require **polars**. Install it with the `parquet` extra:
+
+```bash
+pip install gaiahealpixcache[parquet]
+```
+
+DR3 and DR4 use separate cache namespaces, so both can be cached side by side.
+`sampled_spectra` is DR3-only (the DR4 archive does not distribute pre-sampled
+spectra); use `continuous_spectra_dr4` for DR4 spectroscopy.
 
 ### Custom Products
 
@@ -181,6 +204,14 @@ Requires gaiaxpy to be installed:
 pip install gaiahealpixcache[spectro]
 ```
 
+For the **DR4** equivalent (`product="continuous_spectra_dr4"`, Parquet input
+and the DR4 dispersion relation) gaiaxpy 3.0 and polars are required — the
+`spectro` extra pulls in both:
+
+```bash
+pip install gaiahealpixcache[spectro]   # gaiaxpy>=3.0 + polars
+```
+
 Usage is identical to `sampled_spectra` — just pass `product="continuous_spectra"`:
 
 ```python
@@ -208,7 +239,7 @@ wavelengths = gaiahealpixcache.spectro_wavelengths()
 print(wavelengths)  # [336., 338., 340., ..., 1018., 1020.]
 ```
 
-Wavelengths are 343 values from 336 to 1020 nm with a step of 2 nm. For custom products with a narrower `spectro_flux_cols` range, only the corresponding wavelengths are returned. The same function works for the `continuous_spectra` product.
+Wavelengths are 343 values from 336 to 1020 nm with a step of 2 nm for the `sampled_spectra` and DR3 `continuous_spectra` products. Gaia DR4 `continuous_spectra_dr4` uses a finer grid of 685 values with a step of 1 nm — `spectro_wavelengths("continuous_spectra_dr4")` returns it automatically. For custom products with a narrower `spectro_flux_cols` range, only the corresponding wavelengths are returned.
 
 ### Catalog Matching
 

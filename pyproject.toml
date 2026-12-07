@@ -42,14 +42,19 @@ test = [
     "pytest-mock",
     "pytest-cov",
     "pandas",
+    "polars",
 ]
 dev = [
     "black",
     "pylint",
     "pre-commit",
 ]
+parquet = [
+    "polars>=1.0",
+]
 spectro = [
-    "gaiaxpy>=1.0",
+    "gaiaxpy>=3.0",
+    "polars>=1.0",
 ]
 
 [tool.pytest.ini_options]

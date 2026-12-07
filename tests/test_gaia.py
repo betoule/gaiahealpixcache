@@ -8,17 +8,22 @@ import pytest
 
 from gaiahealpixcache.gaia import (
     COLUMNS_OF_INTEREST,
+    _region_path,
+    _region_cache,
+    _resolve_region,
     get_pix_range,
     get_pixlist,
     haversine,
     match_catalogs,
     parse_md5sum,
+    parse_md5sum_regions,
     process_continuous_spectra,
     query,
     query_rectangular,
     query_spectra,
     query_spectra_rectangular,
     read_gaia,
+    read_gaia_parquet,
     read_gaia_spectra,
     retrieve_gaia_data,
     spectro_wavelengths,
@@ -543,6 +548,16 @@ def test_spectro_wavelengths_default():
 def test_spectro_wavelengths_with_product_string():
     wavelengths = spectro_wavelengths("sampled_spectra")
     assert len(wavelengths) == 343
+
+
+def test_spectro_wavelengths_dr4_continuous():
+    wavelengths = spectro_wavelengths("continuous_spectra_dr4")
+    assert len(wavelengths) == 685
+    assert wavelengths[0] == 336.0
+    assert wavelengths[-1] == 1020.0
+    np.testing.assert_allclose(np.diff(wavelengths), 1.0)
+    # DR3 continuous keeps the coarser 2 nm grid.
+    assert len(spectro_wavelengths("continuous_spectra")) == 343
 
 
 def test_spectro_wavelengths_custom_flux_range():
@@ -1072,3 +1087,251 @@ def test_query_spectra_rectangular_ra_wrap(mocker):
     meta, flux = query_spectra_rectangular(358.0, 2.0, 9.0, 12.0)
     assert len(meta) == 2
     assert flux.shape == (2, 2)
+
+
+# ---------------------------------------------------------------------------
+# DR4 (Parquet + HEALPix nested quadtree regions)
+# ---------------------------------------------------------------------------
+
+
+def _make_parquet(path, source_ids, ra, dec, gmag):
+    """Write a small DR4-style Parquet file and return its path."""
+    import polars as pl
+
+    df = pl.DataFrame(
+        {
+            "source_id": np.asarray(source_ids, dtype=np.int64),
+            "ra": np.asarray(ra, dtype=np.float64),
+            "dec": np.asarray(dec, dtype=np.float64),
+            "phot_g_mean_mag": np.asarray(gmag, dtype=np.float64),
+        }
+    )
+    df.write_parquet(path)
+    return path
+
+
+def _make_full_parquet(path, source_ids, ra, dec):
+    """Write a Parquet file containing every COLUMNS_OF_INTEREST column."""
+    import polars as pl
+
+    n = len(source_ids)
+    data = {}
+    for col in COLUMNS_OF_INTEREST:
+        if col == "source_id":
+            data[col] = np.asarray(source_ids, dtype=np.int64)
+        elif col == "ra":
+            data[col] = np.asarray(ra, dtype=np.float64)
+        elif col == "dec":
+            data[col] = np.asarray(dec, dtype=np.float64)
+        else:
+            data[col] = np.zeros(n, dtype=np.float64)
+    pl.DataFrame(data).write_parquet(path)
+    return path
+
+
+def _depth2_leaves():
+    """Full prefix-free cover at quadtree depth 2 (base pixel + 2 children)."""
+    glyph = "0123456789AB"
+    leaves = set()
+    for base in range(12):
+        for a in range(4):
+            for b in range(4):
+                leaves.add(glyph[base] + glyph[a] + glyph[b])
+    return leaves
+
+
+def test_read_gaia_parquet():
+    with tempfile.TemporaryDirectory() as d:
+        p = _make_parquet(
+            os.path.join(d, "t.parquet"),
+            [12345, 12346],
+            [76.377, 10.0],
+            [52.831, -3.0],
+            [15.0, 18.0],
+        )
+        cols = ["source_id", "ra", "dec", "phot_g_mean_mag"]
+        result = read_gaia_parquet(p, cols)
+        assert len(result) == 2
+        assert result.dtype.names == tuple(cols)
+        assert result["source_id"].dtype == np.int64
+        assert result["ra"][0] == pytest.approx(76.377)
+
+
+def test_read_gaia_parquet_where():
+    with tempfile.TemporaryDirectory() as d:
+        p = _make_parquet(
+            os.path.join(d, "t.parquet"),
+            [12345, 12346],
+            [76.377, 10.0],
+            [52.831, -3.0],
+            [15.0, 18.0],
+        )
+        cols = ["source_id", "ra", "dec", "phot_g_mean_mag"]
+        result = read_gaia_parquet(p, cols, where="phot_g_mean_mag < 16")
+        assert len(result) == 1
+        assert result["source_id"][0] == 12345
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("polars") is not None,
+    reason="polars is installed - cannot test ImportError path",
+)
+def test_read_gaia_parquet_import_error():
+    with pytest.raises(ImportError, match="polars is required"):
+        read_gaia_parquet("/nonexistent.parquet")
+
+
+def test_parse_md5sum_regions():
+    lines = [
+        "abc  ./data/region=000/sector_001/GaiaSource_000_001_001.parquet\n",
+        "def  ./data/region=000/sector_001/GaiaSource_000_001_002.parquet\n",
+        "111  ./data/region=0101/sector_001/GaiaSource_0101_001_001.parquet\n",
+        "aaa  ./data/region=000/sector_001/other.txt\n",
+        "junk line without parquet\n",
+    ]
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
+        f.writelines(lines)
+        tmpfile = f.name
+    try:
+        regions = parse_md5sum_regions(tmpfile)
+    finally:
+        os.unlink(tmpfile)
+    assert set(regions) == {"000", "0101"}
+    assert len(regions["000"]) == 2
+    assert regions["0101"] == [
+        "data/region=0101/sector_001/GaiaSource_0101_001_001.parquet"
+    ]
+
+
+def test_region_path_resolve_roundtrip():
+    import healpy
+
+    leaves = _depth2_leaves()
+    rng = np.random.default_rng(42)
+    ra = rng.uniform(0, 360, 200)
+    dec = np.degrees(np.arcsin(rng.uniform(-1, 1, 200)))
+    depth = 2
+    nside = 2**depth
+    for r, d in zip(ra, dec):
+        pix = healpy.ang2pix(nside, r, d, lonlat=True, nest=True)
+        path = _region_path(pix, depth)
+        assert len(path) == depth + 1
+        assert _resolve_region(path, leaves) == path
+
+
+def test_resolve_region_prefers_longest_prefix_and_ancestor():
+    leaves = {"3", "0101", "0102"}
+    assert _resolve_region("3" + "00" * 3, leaves) == "3"
+    assert _resolve_region("01010", leaves) == "0101"
+    assert _resolve_region("0109", leaves) is None
+
+
+def test_get_pix_range_region_branch(mocker):
+    import healpy
+
+    leaves = _depth2_leaves()
+    mocker.patch("gaiahealpixcache.gaia._get_region_map", return_value=leaves)
+    ra, dec = 76.377, 52.831
+    depth = 2
+    nside = 2**depth
+    pix = healpy.ang2pix(nside, ra, dec, lonlat=True, nest=True)
+    expected = _region_path(pix, depth)
+    result = get_pix_range([ra], [dec], product="source_dr4")
+    assert result == [expected]
+
+
+def test_retrieve_gaia_data_region_parquet(mocker):
+    with tempfile.TemporaryDirectory() as d:
+        p = _make_full_parquet(
+            os.path.join(d, "t.parquet"),
+            [12345, 12346],
+            [76.377, 76.4],
+            [52.831, 52.8],
+        )
+        mocker.patch(
+            "gaiahealpixcache.gaia._get_region_map",
+            return_value={"0101": ["data/region=0101/sector_001/x.parquet"]},
+        )
+        mock_cached = mocker.patch(
+            "gaiahealpixcache.gaia.cached_download", return_value=p
+        )
+        mock_save = mocker.patch("numpy.save")
+        mocker.patch("os.remove")
+        mocker.patch("os.path.exists", return_value=False)
+
+        result = retrieve_gaia_data("0101", product="source_dr4")
+        mock_cached.assert_called_once()
+        mock_save.assert_called_once()
+        assert len(result) == 2
+        assert "ra" in result.dtype.names
+
+
+def test_retrieve_gaia_data_region_multichunk(mocker):
+    with tempfile.TemporaryDirectory() as d:
+        p = _make_full_parquet(
+            os.path.join(d, "t.parquet"),
+            [12345, 12346],
+            [76.377, 76.4],
+            [52.831, 52.8],
+        )
+        mocker.patch(
+            "gaiahealpixcache.gaia._get_region_map",
+            return_value={"0101": ["a/x.parquet", "a/y.parquet"]},
+        )
+        mocker.patch("gaiahealpixcache.gaia.cached_download", return_value=p)
+        mocker.patch("numpy.save")
+        removes = mocker.patch("os.remove")
+        mocker.patch("os.path.exists", return_value=False)
+
+        result = retrieve_gaia_data("0101", product="source_dr4")
+        assert len(result) == 4  # two chunks of two rows concatenated
+        assert removes.call_count == 2
+
+
+def test_retrieve_gaia_data_region_continuous(mocker):
+    """DR4 continuous path: multi-chunk calibrate + enrich from source_dr4."""
+    mocker.patch(
+        "gaiahealpixcache.gaia._get_region_map",
+        return_value={"0101": ["a/x.parquet"]},
+    )
+    mocker.patch(
+        "gaiahealpixcache.gaia.cached_download", return_value="/tmp/cont.parquet"
+    )
+    mock_process = mocker.patch(
+        "gaiahealpixcache.gaia.process_continuous_spectra",
+        return_value=(
+            np.rec.fromarrays([np.array([12345, 12346])], names=["source_id"]),
+            np.array([[1.0] * 343, [2.0] * 343], dtype=np.float32),
+        ),
+    )
+    mock_source = mocker.patch(
+        "gaiahealpixcache.gaia.retrieve_gaia_data",
+        return_value=_make_mock_source_data(n=2, start_sid=12345),
+    )
+    mocker.patch("numpy.savez")
+    mocker.patch("os.remove")
+    mocker.patch("os.path.exists", return_value=False)
+
+    meta, flux = retrieve_gaia_data("0101", product="continuous_spectra_dr4")
+    mock_process.assert_called_once()
+    assert mock_source.call_count == 1
+    # enrichment must pull the DR4 source product, not DR3
+    assert mock_source.call_args.kwargs.get("product") == "source_dr4"
+    assert list(meta.dtype.names) == ["source_id", "ra", "dec"]
+    assert flux.shape == (2, 343)
+
+
+def test_process_continuous_spectra_parquet_format(mocker, mock_gaiaxpy):
+    """file_format='parquet' hands the path straight to gaiaxpy (no gzip)."""
+    mock_result, mock_sampling = _make_mock_calibrate_result([12345])
+    mock_gaiaxpy.calibrate.return_value = (mock_result, mock_sampling)
+
+    meta, flux = process_continuous_spectra(
+        "/tmp/dr4_cont.parquet", ["source_id"], file_format="parquet"
+    )
+    assert len(meta) == 1
+    assert flux.shape == (1, 343)
+    # called directly with the parquet path, not a temp ecsv
+    mock_gaiaxpy.calibrate.assert_called_once_with(
+        "/tmp/dr4_cont.parquet", save_file=False
+    )

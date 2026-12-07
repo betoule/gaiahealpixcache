@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Gaia DR4 support** via new opt-in products (`source_dr4`, `bright_sources_dr4`, `continuous_spectra_dr4`), fully backward compatible with the existing DR3 products. Migration is a one-word change of the `product=` argument.
+- DR4 products are read from Parquet and use the HEALPix nested quadtree `region=` partitioning (files may be split into several chunks per region, transparently downloaded and concatenated).
+- `spectro_wavelengths()` is now release-aware: the DR4 continuous spectra grid is 685 points (336–1020 nm, 1 nm step) versus 343 for DR3.
+- New public helpers `read_gaia_parquet()` and `parse_md5sum_regions()`.
+
+### Changed
+- `GaiaProduct` gained `release`, `partition`, `file_format` and `source_product` fields, all included in the cache key so DR3/DR4 caches never collide.
+- `continuous_spectra` enrichment now resolves the companion source catalogue via `source_product` (so DR4 continuous spectra are enriched from `source_dr4`).
+- The `spectro` extra now requires `gaiaxpy>=3.0` (DR4 calibration, native Parquet input, DR4 dispersion relation).
+
+### Dependencies
+- New optional extra `[parquet]` (`polars>=1.0`), required to read the DR4 Parquet products.
+
 ## [0.3.1] — 2025-05-31
 
 ### Fixed

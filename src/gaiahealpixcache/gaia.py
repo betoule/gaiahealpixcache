@@ -3,6 +3,7 @@
 import ast
 import gzip
 import os
+import re
 
 import healpy
 import numpy as np
@@ -139,6 +140,80 @@ def parse_md5sum(fn, file_prefix="GaiaSource_", file_ext=".csv.gz"):
     return bins, ranges
 
 
+_region_cache: dict[str, dict[str, list[str]]] = {}
+
+_REGION_GLYPH = "0123456789AB"
+
+
+def parse_md5sum_regions(fn):
+    """Map DR4 HEALPix nested quadtree region strings to their data files.
+
+    DR4 products partition the sky with a HEALPix nested quadtree encoded as
+    strings: the first glyph is the base pixel (0-11, written 0-9, A, B) and
+    each following glyph is a quadtree child (0-3). Files live at
+    ``region=<R>/sector_<S>/<prefix>_<R>_<S>_<NNN>.parquet`` and a single
+    region may be split across several ``NNN`` chunk files.
+
+    Parameters
+    ----------
+    fn : str
+        Path to the MD5SUM index file.
+
+    Returns
+    -------
+    dict[str, list[str]]
+        Mapping region string -> list of file paths relative to the product URL.
+    """
+    regions: dict[str, list[str]] = {}
+    with open(fn, encoding="utf-8") as fid:
+        for line in fid:
+            if ".parquet" not in line:
+                continue
+            match = re.search(r"region=(\w+)/", line)
+            if not match:
+                continue
+            path = line.strip().split()[-1]
+            rel = path[2:] if path.startswith("./") else path
+            regions.setdefault(match.group(1), []).append(rel)
+    return regions
+
+
+def _get_region_map(product: GaiaProduct) -> dict[str, list[str]]:
+    if product.name not in _region_cache:
+        _region_cache[product.name] = parse_md5sum_regions(_get_md5sum_path(product))
+    return _region_cache[product.name]
+
+
+def _region_path(pix, depth):
+    """Encode a HEALPix nested index at ``depth`` as a quadtree path string."""
+    base = pix // (4**depth)
+    rest = pix % (4**depth)
+    digits = [(rest >> (2 * (depth - 1 - k))) & 3 for k in range(depth)]
+    return _REGION_GLYPH[base] + "".join(_REGION_GLYPH[d] for d in digits)
+
+
+def _resolve_region(path, regions):
+    """Return the leaf region that is the longest prefix of ``path``."""
+    for length in range(len(path), 0, -1):
+        if path[:length] in regions:
+            return path[:length]
+    return None
+
+
+def _get_region_range(ra, dec, regions):
+    """Return DR4 region strings covering the given coordinates."""
+    depth = max(len(r) for r in regions) - 1
+    nside = 2**depth
+    radecs = [conform_coordinates(r, d) for r, d in zip(np.ravel(ra), np.ravel(dec))]
+    out = set()
+    for ra_, dec_ in radecs:
+        pix = healpy.ang2pix(nside, ra_, dec_, lonlat=True, nest=True)
+        reg = _resolve_region(_region_path(pix, depth), regions)
+        if reg is not None:
+            out.add(reg)
+    return sorted(out)
+
+
 def get_pixlist(ras, decs, level=8):
     """Return list of healpix pixels matching ra, dec coordinates.
 
@@ -182,6 +257,8 @@ def get_pix_range(ra, dec, product: str | GaiaProduct | None = None):
         Pixel range strings covered by the given sky coordinates.
     """
     prod = _resolve_product(product)
+    if prod.partition == "region":
+        return _get_region_range(ra, dec, _get_region_map(prod))
     pixlist = get_pixlist(ra, dec)
     md5path = _get_md5sum_path(prod)
     bins, ranges = parse_md5sum(md5path, prod.file_prefix, prod.file_ext)
@@ -200,6 +277,7 @@ def _cache_filename(product: GaiaProduct, pixel_range: str) -> str:
 def process_continuous_spectra(
     csv_path: str,
     meta_cols: list[str] | None = None,
+    file_format: str = "csv",
 ) -> tuple[np.recarray, np.ndarray]:
     """Process a downloaded XP continuous mean spectrum file through gaiaxpy.
 
@@ -207,6 +285,10 @@ def process_continuous_spectra(
     sampling to produce calibrated flux values on a regular wavelength
     grid (336-1020 nm, step 2 nm). Returns the same (meta, flux) format
     as the existing sampled spectra.
+
+    For ``file_format="parquet"`` (Gaia DR4), the Parquet file is handed
+    directly to gaiaxpy (which auto-detects the release) without any
+    gzip/ECSV round-trip.
 
     Notes
     -----
@@ -219,15 +301,17 @@ def process_continuous_spectra(
     Parameters
     ----------
     csv_path : str
-        Path to the gzipped ECSV file (as downloaded by cached_download).
+        Path to the source file (gzipped ECSV for DR3, Parquet for DR4).
     meta_cols : list[str], optional
         Desired metadata columns (default: ``["source_id"]``).  Only
         columns actually present in the gaiaxpy output are returned.
+    file_format : str, optional
+        ``"csv"`` (gzipped ECSV, default) or ``"parquet"`` (DR4).
 
     Returns
     -------
     tuple[np.recarray, np.ndarray]
-        (metadata recarray, flux 2D array of shape (n_sources, 343))
+        (metadata recarray, flux 2D array)
     """
     if meta_cols is None:
         meta_cols = ["source_id"]
@@ -244,13 +328,14 @@ def process_continuous_spectra(
 
     tmpname = ""
     try:
-        with tempfile.NamedTemporaryFile(suffix=".ecsv", delete=False) as tmp:
-            tmpname = tmp.name
-            with gzip.open(csv_path, "rb") as gz:
-                tmp.write(gz.read())
-
-        result, _sampling = calibrate(tmpname, save_file=False)
-
+        if file_format == "parquet":
+            result, _sampling = calibrate(csv_path, save_file=False)
+        else:
+            with tempfile.NamedTemporaryFile(suffix=".ecsv", delete=False) as tmp:
+                tmpname = tmp.name
+                with gzip.open(csv_path, "rb") as gz:
+                    tmp.write(gz.read())
+            result, _sampling = calibrate(tmpname, save_file=False)
     finally:
         if tmpname and os.path.exists(tmpname):
             os.unlink(tmpname)
@@ -260,7 +345,8 @@ def process_continuous_spectra(
         meta = np.rec.fromarrays(
             [np.array([], dtype=dt) for dt in dtypes], names=meta_cols
         )
-        return meta, np.empty((0, 343), dtype=np.float32)
+        width = int(np.size(_sampling)) if _sampling is not None else 0
+        return meta, np.empty((0, width), dtype=np.float32)
 
     # Only extract columns actually present in the calibrate output.
     available = {c for c in meta_cols if c in result.columns}
@@ -305,16 +391,23 @@ def retrieve_gaia_data(
         if os.path.exists(fname):
             return _load_cached(fname, prod.spectro)
 
-        rawname = f"{prod.file_prefix}{pixel_range}{prod.file_ext}"
-        sampled = cached_download(f"{prod.url}{rawname}")
+        if prod.partition == "region":
+            relpaths = _get_region_map(prod)[pixel_range]
+            raws = [cached_download(f"{prod.url}{rel}") for rel in relpaths]
+        else:
+            rawname = f"{prod.file_prefix}{pixel_range}{prod.file_ext}"
+            raws = [cached_download(f"{prod.url}{rawname}")]
+
         if prod.continuous:
-            meta, flux = process_continuous_spectra(sampled, prod.spectro_meta_cols)
+            meta, flux = _process_continuous_files(raws, prod)
 
             # Enrich metadata with columns missing from gaiaxpy output
             # (e.g. ra, dec) by matching against the source catalogue tile.
+            # DR3/DR4 source and continuous products share the same sky
+            # partitioning, so the same pixel_range / region is used.
             missing = [c for c in prod.spectro_meta_cols if c not in meta.dtype.names]
             if missing:
-                source = retrieve_gaia_data(pixel_range)
+                source = retrieve_gaia_data(pixel_range, product=prod.source_product)
                 idx_cont, idx_src = match_catalogs(meta, source)
                 enriched = {}
                 for col in prod.spectro_meta_cols:
@@ -336,15 +429,52 @@ def retrieve_gaia_data(
             np.savez(fname, meta=meta, flux=flux)
         elif prod.spectro:
             meta, flux = read_gaia_spectra(
-                sampled, prod.spectro_meta_cols, prod.spectro_flux_cols, prod.where
+                raws[0], prod.spectro_meta_cols, prod.spectro_flux_cols, prod.where
             )
             np.savez(fname, meta=meta, flux=flux)
         else:
-            sources = read_gaia(sampled, prod.columns, prod.where)
+            sources = _read_photometry_files(raws, prod)
             np.save(fname, sources)
             meta, flux = sources, None  # type: ignore
-        os.remove(sampled)
+        for raw in raws:
+            os.remove(raw)
         return (meta, flux) if prod.spectro else meta
+
+
+def _read_photometry_files(raws: list[str], product: GaiaProduct) -> np.recarray:
+    """Read one or more photometry files into a single recarray.
+
+    Handles the DR3 single gzipped CSV case and the DR4 multi-chunk Parquet
+    case (all chunks of a region are concatenated).
+    """
+    if product.file_format == "parquet":
+        parts = [read_gaia_parquet(raw, product.columns, product.where) for raw in raws]
+        if not parts:
+            return np.rec.array([], dtype=[("source_id", "i8")])
+        return parts[0] if len(parts) == 1 else np.hstack(parts)
+    return read_gaia(raws[0], product.columns, product.where)
+
+
+def _process_continuous_files(
+    raws: list[str], product: GaiaProduct
+) -> tuple[np.recarray, np.ndarray]:
+    """Calibrate one or more continuous-spectra files and concatenate."""
+    metas: list[np.recarray] = []
+    fluxs: list[np.ndarray] = []
+    for raw in raws:
+        meta, flux = process_continuous_spectra(
+            raw, product.spectro_meta_cols, product.file_format
+        )
+        metas.append(meta)
+        fluxs.append(flux)
+    if not metas:
+        return (
+            np.rec.array([], dtype=[("source_id", "i8")]),
+            np.empty((0, 0), dtype=np.float32),
+        )
+    meta = metas[0] if len(metas) == 1 else np.hstack(metas)
+    flux = np.vstack(fluxs)
+    return meta, flux
 
 
 def read_gaia(
@@ -400,6 +530,54 @@ def read_gaia(
         flux.append(process(line))
 
     result = np.rec.fromrecords(flux, names=keys)
+    if where is not None:
+        mask = _safe_eval_where(where, result)
+        result = result[mask]
+    return result
+
+
+def read_gaia_parquet(
+    fname: str,
+    columns: list[str] | None = None,
+    where: str | None = None,
+) -> np.recarray:
+    """Parse a Gaia Parquet file (DR4) into a numpy recarray.
+
+    Uses polars for column projection. ``source_id`` is stored as int64 and
+    all other columns as float64, matching the gzipped-CSV reader output.
+
+    Parameters
+    ----------
+    fname : str
+        Path to the Parquet file.
+    columns : list[str], optional
+        Columns to retain. Uses COLUMNS_OF_INTEREST if not given.
+    where : str | None, optional
+        Filter expression evaluated as a boolean mask. Only matching rows
+        are returned.
+
+    Returns
+    -------
+    np.recarray
+        Structured array with selected columns.
+    """
+    if columns is None:
+        columns = COLUMNS_OF_INTEREST
+
+    try:
+        import polars as pl
+    except ImportError as exc:
+        raise ImportError(
+            "polars is required to read Parquet (DR4) products. "
+            "Install with: pip install gaiahealpixcache[parquet]"
+        ) from exc
+
+    table = pl.scan_parquet(fname).select(list(columns)).collect()
+    arrays = []
+    for col in columns:
+        values = table[col].to_numpy()
+        arrays.append(values.astype(np.int64 if col == "source_id" else np.float64))
+    result = np.rec.fromarrays(arrays, names=list(columns))
     if where is not None:
         mask = _safe_eval_where(where, result)
         result = result[mask]
@@ -731,14 +909,24 @@ def query_spectra_rectangular(
 
 
 _SPECTRO_WAVELENGTHS = np.arange(336, 1022, 2, dtype=np.float64)
+# Gaia DR4 continuous spectra use a 1 nm grid (685 points) over the same range.
+_SPECTRO_WAVELENGTHS_DR4 = np.arange(336, 1021, 1, dtype=np.float64)
+
+
+def _wavelength_grid(product: "GaiaProduct") -> np.ndarray:
+    """Return the full wavelength grid used by a spectro product's flux array."""
+    if getattr(product, "release", "dr3") == "dr4":
+        return _SPECTRO_WAVELENGTHS_DR4
+    return _SPECTRO_WAVELENGTHS
 
 
 def spectro_wavelengths(product: str | GaiaProduct | None = None) -> np.ndarray:
     """Return the wavelengths corresponding to the sampled spectrum flux points.
 
-    Gaia sampled mean spectra use 343 wavelength positions from 336 to 1020 nm
-    with a step of 2 nm. If a custom product specifies a narrower flux range,
-    only the corresponding wavelengths are returned.
+    Gaia sampled / DR3 continuous mean spectra use 343 wavelength positions from
+    336 to 1020 nm in steps of 2 nm. Gaia DR4 continuous spectra use 685 points
+    in steps of 1 nm. If a custom product specifies a narrower flux range, only
+    the corresponding wavelengths are returned.
 
     Parameters
     ----------
@@ -752,7 +940,7 @@ def spectro_wavelengths(product: str | GaiaProduct | None = None) -> np.ndarray:
     """
     prod = _resolve_product(product or "sampled_spectra")
     start, stop = prod.spectro_flux_cols
-    return _SPECTRO_WAVELENGTHS[start - 4 : stop - 4].copy()
+    return _wavelength_grid(prod)[start - 4 : stop - 4].copy()
 
 
 def match_catalogs(

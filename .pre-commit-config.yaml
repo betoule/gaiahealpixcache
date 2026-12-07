@@ -18,3 +18,4 @@ repos:
           - healpy
           - requests
           - tqdm
+          - filelock
